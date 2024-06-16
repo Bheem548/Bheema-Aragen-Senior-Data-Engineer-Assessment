@@ -1,0 +1,49 @@
+
+version: 2
+
+models:
+  - name: my_first_dbt_model
+    description: "A starter dbt model"
+    columns:
+      - name: id
+        description: "The primary key for this table"
+        data_tests:
+          - unique
+          - not_null
+
+  - name: my_second_dbt_model
+    description: "A starter dbt model"
+    columns:
+      - name: id
+        description: "The primary key for this table"
+        data_tests:
+          - unique
+          - not_null
+
+  - name: snowflake_customer_purchases
+    description: "A sample sql query"
+    columns:
+      - name : c_custkey
+        description : "c_custkey column"
+        data_tests:
+          - unique
+          - not_null
+      
+      - name : c_name
+        description : "Customer Name"
+        data_tests :
+          - unique
+          - not_null
+
+      - name : c_natinal_key
+        description : "Nation"
+        data_tests : 
+          - unique
+          - not_null
+  
+  - name : cumulative_orders_by_date
+    columns :
+      - name : o_orderdate
+        data_tests:
+          - unique
+          - not_null
