@@ -1,0 +1,488 @@
+name: adventureworks-onprem-lakehouse-jdbc
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+  env_file: .env
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+    AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER}
+    AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+    HDFS_USER: ${HDFS_USER:-hadoop}
+    HADOOP_USER_NAME: ${HDFS_USER:-hadoop}
+    WEBHDFS_URL: http://namenode:9870
+    HDFS_URI: hdfs://namenode:8020
+    HDFS_RAW_PATH: /lakehouse/raw
+    HDFS_PUBLISHED_PATH: /lakehouse/published
+    HDFS_WAREHOUSE_URI: hdfs://namenode:8020/lakehouse/warehouse
+    ICEBERG_VERSION: ${ICEBERG_VERSION:-1.10.2}
+    ICEBERG_JDBC_URI: ${ICEBERG_JDBC_URI:-jdbc:postgresql://postgres:5432/iceberg_catalog}
+    POSTGRES_JDBC_VERSION: ${POSTGRES_JDBC_VERSION:-42.7.15}
+    SQL_ENDPOINT_HOST: spark-thrift
+    SQL_ENDPOINT_PORT: "10000"
+    SQL_ENDPOINT_USER: spark
+    SQL_ENDPOINT_AUTH: NOSASL
+    HADOOP_CONF_DIR: /opt/hadoop/conf
+    POSTGRES_USER: ${POSTGRES_USER}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    DQ_FRESHNESS_HOURS: ${DQ_FRESHNESS_HOURS:-24}
+    PYTHONPATH: /opt/airflow/app/src
+    PYSPARK_PYTHON: python3
+    SPARK_HOME: /home/airflow/.local/lib/python3.11/site-packages/pyspark
+    SPARK_SQL_SHUFFLE_PARTITIONS: ${SPARK_SQL_SHUFFLE_PARTITIONS:-8}
+    PATH: /home/airflow/.local/lib/python3.11/site-packages/pyspark/bin:/home/airflow/.local/bin:/usr/local/bin:/usr/bin:/bin
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - ./src:/opt/airflow/app/src:ro
+    - ./jobs:/opt/airflow/app/jobs:ro
+    - ./scripts:/opt/airflow/app/scripts:ro
+    - ./config/hadoop:/opt/hadoop/conf:ro
+    - ./data:/opt/airflow/data
+    - ./logs:/opt/airflow/logs
+    - ./tests:/opt/airflow/app/tests
+    - ./:/opt/airflow/project
+  user: "50000:0"
+  depends_on:
+    postgres:
+      condition: service_healthy
+    postgres-db-init:
+      condition: service_completed_successfully
+    hdfs-init:
+      condition: service_completed_successfully
+    spark-master:
+      condition: service_started
+    spark-worker:
+      condition: service_started
+    spark-thrift:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16.6
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_DB: airflow
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Handles both fresh and previously initialized PostgreSQL volumes.
+  postgres-db-init:
+    image: postgres:16.6
+    env_file: .env
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-lc"]
+    command: |
+      set -euo pipefail
+      for db in iceberg_catalog superset; do
+        exists="$$(psql -h postgres -U "$${POSTGRES_USER}" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$${db}'")"
+        if [[ "$${exists}" != "1" ]]; then
+          createdb -h postgres -U "$${POSTGRES_USER}" "$${db}"
+        fi
+      done
+      echo "Required PostgreSQL databases exist."
+    restart: "no"
+
+  # Prepare named-volume mount points before Hadoop starts. The Apache Hadoop
+  # image runs as UID 1000; world-writable leaf directories keep this local POC
+  # independent of host/WSL UID mapping. This is not a production permission model.
+  hdfs-volume-init:
+    image: ghcr.io/apache/hadoop:3.3.6
+    user: "0:0"
+    entrypoint: ["/bin/bash", "-lc"]
+    command: |
+      set -euo pipefail
+      mkdir -p /data/dfs/name /data/dfs/data
+      chmod 0777 /data/dfs/name /data/dfs/data
+      echo "HDFS named-volume directories are prepared."
+    volumes:
+      - namenode_data:/data/dfs/name
+      - datanode_data:/data/dfs/data
+    restart: "no"
+
+  # Format only a genuinely empty NameNode volume. Never auto-format an
+  # existing non-empty volume, because that could orphan existing HDFS data.
+  # namenode-format:
+  #   image: ghcr.io/apache/hadoop:3.3.6
+  #   hostname: namenode-format
+  #   environment:
+  #     HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+  #   entrypoint: ["/bin/bash", "-c"]
+  #   command: |
+  #     set -euo pipefail
+  #     if [[ -f /data/dfs/name/current/VERSION ]]; then
+  #       echo "Existing NameNode format found; leaving it unchanged."
+  #     elif find /data/dfs/name -mindepth 1 -maxdepth 1 | grep -q .; then
+  #       echo "ERROR: NameNode volume is non-empty but has no VERSION file." >&2
+  #       echo "Back up the volume and inspect it; do not automatically format it." >&2
+  #       exit 20
+  #     else
+  #       echo "Formatting empty NameNode volume for the first time."
+  #       hdfs namenode -format -nonInteractive
+  #     fi
+  #   volumes:
+  #     - namenode_data:/data/dfs/name
+  #     - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+  #     - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+  #   depends_on:
+  #     hdfs-volume-init:
+  #       condition: service_completed_successfully
+  #   restart: "no"
+  namenode-format:
+    image: ghcr.io/apache/hadoop:3.3.6
+    hostname: namenode-format
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+
+        if [[ -f /data/dfs/name/current/VERSION ]]; then
+          echo "Existing NameNode format found; leaving it unchanged."
+        elif find /data/dfs/name -mindepth 1 -maxdepth 1 | grep -q .; then
+          echo "ERROR: NameNode volume is non-empty but has no VERSION file." >&2
+          echo "Back up the volume and inspect it; do not automatically format it." >&2
+          exit 20
+        else
+          echo "Formatting empty NameNode volume for the first time."
+          hdfs namenode -format -nonInteractive
+        fi
+    volumes:
+      - namenode_data:/data/dfs/name
+      - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+    depends_on:
+      hdfs-volume-init:
+        condition: service_completed_successfully
+    restart: "no"
+
+  namenode:
+    image: ghcr.io/apache/hadoop:3.3.6
+    hostname: namenode
+    command: ["hdfs", "namenode"]
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    ports:
+      - "127.0.0.1:${HDFS_RPC_HOST_PORT:-8020}:8020"
+      - "127.0.0.1:${HDFS_WEB_HOST_PORT:-9870}:9870"
+    volumes:
+      - namenode_data:/data/dfs/name
+      - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+    depends_on:
+      namenode-format:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "hdfs dfsadmin -safemode get >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  datanode:
+    image: ghcr.io/apache/hadoop:3.3.6
+    hostname: datanode
+    command: ["hdfs", "datanode"]
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    ports:
+      - "127.0.0.1:${HDFS_DATANODE_WEB_HOST_PORT:-9864}:9864"
+    volumes:
+      - datanode_data:/data/dfs/data
+      - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+    depends_on:
+      hdfs-volume-init:
+        condition: service_completed_successfully
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/9864'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
+
+  hdfs-init:
+    image: ghcr.io/apache/hadoop:3.3.6
+    hostname: hdfs-init
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      HADOOP_USER_NAME: ${HDFS_USER:-hadoop}
+    volumes:
+      - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+    depends_on:
+      namenode:
+        condition: service_healthy
+      datanode:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-lc"]
+    command: |
+      set -euo pipefail
+      for attempt in $$(seq 1 60); do
+        if hdfs dfsadmin -report 2>/dev/null | grep -q "Live datanodes (1)"; then break; fi
+        echo "Waiting for one live HDFS DataNode... ($${attempt}/60)"
+        sleep 2
+      done
+      hdfs dfsadmin -report | grep -q "Live datanodes (1)" || { echo "HDFS DataNode did not register"; exit 1; }
+      hdfs dfs -mkdir -p /lakehouse/raw /lakehouse/warehouse /lakehouse/published /tmp
+      hdfs dfs -chmod -R 777 /lakehouse
+      hdfs dfs -chmod 1777 /tmp
+      echo "HDFS lakehouse directories are ready."
+    restart: "no"
+
+  spark-master:
+    image: apache/spark:3.5.6-java17-scala
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master"]
+    environment:
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: "7077"
+      SPARK_MASTER_WEBUI_PORT: "8081"
+      HADOOP_CONF_DIR: /opt/spark/conf
+      HADOOP_USER_NAME: ${HDFS_USER:-hadoop}
+    volumes:
+      - ./config/hadoop/core-site.xml:/opt/spark/conf/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/spark/conf/hdfs-site.xml:ro
+    ports:
+      - "127.0.0.1:${SPARK_MASTER_HOST_PORT:-7077}:7077"
+      - "127.0.0.1:${SPARK_UI_HOST_PORT:-8081}:8081"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/spark-master/7077'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  spark-worker:
+    # image: apache/spark:3.5.6-java17-scala
+    build:
+      context: .
+      dockerfile: Dockerfile.spark
+    hostname: spark-worker
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - --host
+      - spark-worker
+      - --webui-port
+      - "8081"
+      - --cores
+      - ${SPARK_WORKER_CORES:-4}
+      - --memory
+      - ${SPARK_WORKER_MEMORY:-4G}
+      - spark://spark-master:7077
+    environment:
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-4G}
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-4}
+      HADOOP_CONF_DIR: /opt/spark/conf
+      HADOOP_USER_NAME: ${HDFS_USER:-hadoop}
+      PYSPARK_PYTHON: python3.11
+      PYSPARK_DRIVER_PYTHON: python3.11
+    volumes:
+      - ./config/hadoop/core-site.xml:/opt/spark/conf/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/spark/conf/hdfs-site.xml:ro
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8081'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # Spark Thrift Server serves Spark SQL over the HiveServer2 wire protocol.
+  # It is not Hive and does not use Hive Metastore or Hive/Tez.
+  spark-thrift:
+    # image: apache/spark:3.5.6-java17-scala
+    build:
+      context: .
+      dockerfile: Dockerfile.spark
+    hostname: spark-thrift
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        exec /opt/spark/bin/spark-submit \
+          --class org.apache.spark.sql.hive.thriftserver.HiveThriftServer2 \
+          --master spark://spark-master:7077 \
+          --deploy-mode client \
+          --conf spark.jars.ivy=/tmp/ivy2 \
+          --conf spark.driver.extraClassPath=/tmp/ivy2/jars/* \
+          --conf spark.driver.userClassPathFirst=true \
+          --packages org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:$${ICEBERG_VERSION},org.postgresql:postgresql:$${POSTGRES_JDBC_VERSION} \
+          --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions \
+          --conf spark.sql.catalog.lake=org.apache.iceberg.spark.SparkCatalog \
+          --conf spark.sql.catalog.lake.type=jdbc \
+          --conf "spark.sql.catalog.lake.uri=$${ICEBERG_JDBC_URI}" \
+          --conf "spark.sql.catalog.lake.jdbc.user=$${POSTGRES_USER}" \
+          --conf "spark.sql.catalog.lake.jdbc.password=$${POSTGRES_PASSWORD}" \
+          --conf spark.sql.catalog.lake.warehouse=hdfs://namenode:8020/lakehouse/warehouse \
+          --conf spark.sql.catalog.lake.io-impl=org.apache.iceberg.hadoop.HadoopFileIO \
+          --conf spark.hadoop.fs.defaultFS=hdfs://namenode:8020 \
+          --conf spark.hadoop.dfs.client.use.datanode.hostname=true \
+          --conf spark.hadoop.dfs.replication=1 \
+          --conf spark.sql.warehouse.dir=hdfs://namenode:8020/lakehouse/warehouse/spark-sql-warehouse \
+          --conf spark.driver.host=spark-thrift \
+          --conf spark.driver.bindAddress=0.0.0.0 \
+          --conf spark.driver.port=7078 \
+          --conf spark.blockManager.port=7079 \
+          --conf spark.executor.instances=1 \
+          --conf spark.executor.memory=1g \
+          --conf spark.executor.cores=2 \
+          --conf spark.cores.max=2 \
+          --conf spark.sql.shuffle.partitions=8 \
+          --conf spark.redaction.regex='(?i)secret|password|token|access[.]key'
+    env_file: .env
+    environment:
+      HOME: /tmp
+      SPARK_LOCAL_DIRS: /tmp/spark-local
+      ICEBERG_VERSION: ${ICEBERG_VERSION:-1.10.2}
+      ICEBERG_JDBC_URI: ${ICEBERG_JDBC_URI:-jdbc:postgresql://postgres:5432/iceberg_catalog}
+      POSTGRES_JDBC_VERSION: ${POSTGRES_JDBC_VERSION:-42.7.15}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      HADOOP_CONF_DIR: /opt/spark/conf
+      HADOOP_USER_NAME: ${HDFS_USER:-hadoop}
+      PYSPARK_PYTHON: python3.11
+      PYSPARK_DRIVER_PYTHON: python3.11
+    volumes:
+      - ./config/hadoop/core-site.xml:/opt/spark/conf/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/spark/conf/hdfs-site.xml:ro
+      - ./config/spark/hive-site.xml:/opt/spark/conf/hive-site.xml:ro
+    ports:
+      - "127.0.0.1:${SPARK_THRIFT_HOST_PORT:-10000}:10000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      postgres-db-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_healthy
+      spark-worker:
+        condition: service_healthy
+      hdfs-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/10000'"]
+      interval: 15s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+    restart: unless-stopped
+
+  airflow-init:
+    <<: *airflow-common
+    command: >
+      bash -c 'airflow db migrate &&
+      (airflow users list | grep -q "$${AIRFLOW_ADMIN_USER}" ||
+      airflow users create --username "$${AIRFLOW_ADMIN_USER}" --password "$${AIRFLOW_ADMIN_PASSWORD}" --firstname Data --lastname Admin --role Admin --email admin@example.local)'
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "127.0.0.1:${AIRFLOW_HOST_PORT:-8080}:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  superset-init:
+    build:
+      context: ./superset
+      dockerfile: Dockerfile
+    env_file: .env
+    environment:
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      SQLALCHEMY_DATABASE_URI: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/superset
+      SUPERSET_ADMIN_USER: ${SUPERSET_ADMIN_USER}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD}
+      SUPERSET_ADMIN_EMAIL: admin@example.local
+    command: >
+      /bin/sh -c 'superset db upgrade &&
+      (superset fab list-users | grep -q "$${SUPERSET_ADMIN_USER}" ||
+      superset fab create-admin --username "$${SUPERSET_ADMIN_USER}" --firstname BI --lastname Admin --email "$${SUPERSET_ADMIN_EMAIL}" --password "$${SUPERSET_ADMIN_PASSWORD}") &&
+      superset init'
+    volumes:
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+    depends_on:
+      postgres-db-init:
+        condition: service_completed_successfully
+    restart: "no"
+
+  superset:
+    build:
+      context: ./superset
+      dockerfile: Dockerfile
+    env_file: .env
+    environment:
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      SQLALCHEMY_DATABASE_URI: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/superset
+    command: ["/bin/sh", "-c", "superset run -h 0.0.0.0 -p 8088 --with-threads"]
+    ports:
+      - "127.0.0.1:${SUPERSET_HOST_PORT:-8088}:8088"
+    volumes:
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - superset_home:/app/superset_home
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+      spark-thrift:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  namenode_data:
+  datanode_data:
+  superset_home:
