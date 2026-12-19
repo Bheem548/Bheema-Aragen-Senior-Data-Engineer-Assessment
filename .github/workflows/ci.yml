@@ -1,0 +1,33 @@
+name: lakehouse-poc-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-and-static-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install development dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Unit tests
+        run: pytest -q
+      - name: Lint
+        run: ruff check .
+      - name: Compile Python files
+        run: python -m compileall -q dags src jobs tests
+      - name: Validate Compose YAML and XML
+        run: python scripts/validate_static.py
+      - name: Validate shell scripts
+        run: for script in scripts/*.sh; do bash -n "$script"; done
+      - name: Validate Docker Compose model
+        run: |
+          cp .env.example .env
+          docker compose config --quiet

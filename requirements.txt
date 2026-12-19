@@ -1,0 +1,7 @@
+# Runtime dependencies installed by Dockerfile.airflow for ingestion and publication.
+hdfs==2.7.3
+requests==2.32.3
+pyhive==0.7.0
+thrift==0.16.0
+pytest>=8.0
+PyYAML>=6.0
